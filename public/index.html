@@ -2165,10 +2165,6 @@ function saveUtility(e) {
   state.utilities = utilityEditId.value ? state.utilities.map(u => u.id === utility.id ? utility : u) : [...state.utilities, utility];
   utilityDialog.close(); saveData();
 }
-function shouldAutoCreateNextUtilityOnPaid(source) {
-  return source && source.houseId !== "other" && !isOtherBillType(source.type);
-}
-
 function markUtilityPaid(id) {
   const u = state.utilities.find(x => x.id === id); if (!u) return;
   if (isInactiveUtility(u)) {
@@ -2177,7 +2173,7 @@ function markUtilityPaid(id) {
   }
   u.paid = "paid";
   u.paidDate = todayISO();
-  if (shouldAutoCreateNextUtilityOnPaid(u)) addNextUtilityFrom(u);
+  addNextUtilityFrom(u);
   saveData();
 }
 function markUtilityUnpaid(id) {
@@ -2991,8 +2987,53 @@ function saveOtherBill(e) {
   otherBillDialog.close(); saveData();
 }
 
+function otherBillBillingFrequency(b) {
+  if (!b) return "monthly";
+  if (b.frequency === "annual") return "annual";
+  return isInsuranceType(b.type) ? "annual" : "monthly";
+}
+
+function buildNextOtherBillFrom(source) {
+  if (!source) return null;
+  const frequency = otherBillBillingFrequency(source);
+  return {
+    ...source,
+    id: uid(),
+    frequency,
+    statementDate: nextRecurringDate(source.statementDate || source.due, frequency),
+    amount: Number(source.amount || 0),
+    due: nextRecurringDate(source.due || source.statementDate, frequency),
+    paid: "unpaid",
+    paidDate: ""
+  };
+}
+
+function hasMatchingUnpaidOtherBill(source, due) {
+  return (state.otherBills || []).some(b =>
+    b.id !== source.id &&
+    b.type === source.type &&
+    b.provider === source.provider &&
+    b.account === source.account &&
+    b.due === due &&
+    b.paid !== "paid"
+  );
+}
+
+function addNextOtherBillFrom(source) {
+  if (!source || source.paid !== "paid") return null;
+  const newBill = buildNextOtherBillFrom(source);
+  if (!newBill || hasMatchingUnpaidOtherBill(source, newBill.due)) return null;
+  state.otherBills.push(newBill);
+  return newBill;
+}
+
 function markOtherBillPaid(id) {
-  const b = state.otherBills.find(x => x.id === id); if (!b) return; b.paid = "paid"; b.paidDate = todayISO(); saveData();
+  if (!state.otherBills) state.otherBills = [];
+  const b = state.otherBills.find(x => x.id === id); if (!b) return;
+  b.paid = "paid";
+  b.paidDate = todayISO();
+  addNextOtherBillFrom(b);
+  saveData();
 }
 
 function deleteOtherBill(id) {
