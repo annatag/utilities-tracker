@@ -540,6 +540,7 @@ const VIEW_MODE_KEY = `${STORAGE_KEY}-view-mode`;
 let state = null;
 let cloudStorageAvailable = false;
 let cloudSaveWarningShown = false;
+let cloudUpdatedAt = null;
 
 function setCloudStatus(message, kind = "warn") {
   const status = document.getElementById("cloudStatus");
@@ -586,6 +587,7 @@ async function initializeApp() {
     }
 
     const cloudData = await res.json();
+    cloudUpdatedAt = cloudData.updatedAt || null;
 
     console.log("Loaded cloud data:", cloudData);
 
@@ -623,7 +625,8 @@ let maintenanceViewOnly = false;
 let currentView = "utilities";
 let viewMode = safeLocalStorageGet(VIEW_MODE_KEY) === "mobile" ? "mobile" : "desktop";
 
-function todayISO() { return new Date().toISOString().slice(0,10); }
+function toISODate(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
+function todayISO() { return toISODate(new Date()); }
 function uid() { return crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()); }
 function parseDate(s) { const [y,m,d]=s.split("-").map(Number); return new Date(y, m-1, d); }
 function daysUntil(s) { if (!s) return 9999; return Math.ceil((parseDate(s) - parseDate(todayISO())) / 86400000); }
@@ -653,11 +656,11 @@ function normalizeDatePickerValue(value, fallbackYear = new Date().getFullYear()
     const day = Number(monthMatch[2] || 1);
     const year = Number(monthMatch[3] || fallbackYear);
     const parsed = new Date(year, month, day);
-    if (parsed.getFullYear() === year && parsed.getMonth() === month && parsed.getDate() === day) return parsed.toISOString().slice(0,10);
+    if (parsed.getFullYear() === year && parsed.getMonth() === month && parsed.getDate() === day) return toISODate(parsed);
   }
 
   const parsed = new Date(raw);
-  if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0,10);
+  if (!Number.isNaN(parsed.getTime())) return toISODate(parsed);
   return "";
 }
 
@@ -705,9 +708,10 @@ function refreshHouseNames() {
 
 function addMonthsISO(dateStr, months = 1) {
   if (!dateStr) return todayISO();
-  const d = parseDate(dateStr);
-  d.setMonth(d.getMonth() + months);
-  return d.toISOString().slice(0,10);
+  const [y, m, day] = dateStr.split("-").map(Number);
+  const first = new Date(y, m - 1 + months, 1);
+  const lastDay = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  return toISODate(new Date(first.getFullYear(), first.getMonth(), Math.min(day, lastDay)));
 }
 
 function nextRecurringDate(dateStr, frequency = "monthly") {
@@ -1103,22 +1107,41 @@ function buildNextUtilityFrom(source) {
   };
 }
 
-function hasMatchingUnpaidUtility(source, due) {
+const normBillKey = value => String(value || "").trim().toLowerCase();
+function isOpenBillPeriod(b) {
+  return !!b && b.paid !== "paid" && b.paid !== "inactive";
+}
+// Series keys identify the same recurring bill across periods.
+function utilityBillKey(b) {
+  return [b.houseId, b.type, b.provider, b.account].map(normBillKey).join("|");
+}
+function financeItemKey(i) {
+  return [i.houseId, i.sourceRowType, i.name, i.company, i.account].map(normBillKey).join("|");
+}
+// A paid period is superseded once its bill has an open period. Only the open period is shown.
+// Superseded paid periods stay in the saved data, but they are hidden in every view.
+function isSupersededPaidPeriod(item, list, keyFn) {
+  if (!item || item.paid !== "paid") return false;
+  const key = keyFn(item);
+  return (list || []).some(o => o.id !== item.id && isOpenBillPeriod(o) && keyFn(o) === key);
+}
+// A bill already has an open period if any other unpaid record for the same bill exists,
+// regardless of its due date (users often edit due dates on open bills).
+function hasOpenUtilityPeriod(source) {
   return state.utilities.some(u =>
     u.id !== source.id &&
     u.houseId === source.houseId &&
-    u.type === source.type &&
-    u.provider === source.provider &&
-    u.account === source.account &&
-    u.due === due &&
-    u.paid !== "paid"
+    normBillKey(u.type) === normBillKey(source.type) &&
+    normBillKey(u.provider) === normBillKey(source.provider) &&
+    normBillKey(u.account) === normBillKey(source.account) &&
+    isOpenBillPeriod(u)
   );
 }
 
 function addNextUtilityFrom(source) {
   if (!shouldCreateNextUtility(source)) return null;
   const newItem = buildNextUtilityFrom(source);
-  if (!newItem || hasMatchingUnpaidUtility(source, newItem.due)) return null;
+  if (!newItem || hasOpenUtilityPeriod(source)) return null;
   state.utilities.push(newItem);
   return newItem;
 }
@@ -1132,7 +1155,7 @@ async function createNextMonthUtilityFrom(id) {
   if (!source) return;
   const newItem = addNextUtilityFrom(source);
   if (!newItem) {
-    alert("A new period is only created from PAID active utilities. INACTIVE utilities do not roll forward.");
+    alert("No new period was created. This bill is not paid, is inactive, or already has an open period.");
     return;
   }
   await saveData();
@@ -1195,14 +1218,6 @@ function monthStartFromISO(dateStr) {
 
 function isPaidBeforeCurrentMonth(item) {
   if (!item || item.paid !== "paid" || !item.paidDate) return false;
-  const paidMonthStart = monthStartFromISO(item.paidDate);
-  const now = new Date();
-  const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  return paidMonthStart < currentMonthStart;
-}
-
-function isPaidBeforeCurrentMonth(item) {
-  if (!item || item.paid !== "paid" || !item.paidDate) return false;
   const paid = parseDate(item.paidDate);
   const now = new Date();
   const currentMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -1210,13 +1225,12 @@ function isPaidBeforeCurrentMonth(item) {
 }
 
 function addInterval(dateStr, every, unit) {
-  let d = parseDate(dateStr);
   every = Number(every || 0);
   if (!every || unit === "none") return dateStr;
-  if (unit === "days") d.setDate(d.getDate() + every);
-  if (unit === "months") d.setMonth(d.getMonth() + every);
-  if (unit === "years") d.setFullYear(d.getFullYear() + every);
-  return d.toISOString().slice(0,10);
+  if (unit === "days") { const d = parseDate(dateStr); d.setDate(d.getDate() + every); return toISODate(d); }
+  if (unit === "months") return addMonthsISO(dateStr, every);
+  if (unit === "years") return addMonthsISO(dateStr, every * 12);
+  return dateStr;
 }
 
 
@@ -1224,7 +1238,7 @@ function dueDateForDay(day) {
   day = Math.min(Math.max(Number(day || 1), 1), 28);
   const now = new Date();
   const due = new Date(now.getFullYear(), now.getMonth(), day);
-  return due.toISOString().slice(0,10);
+  return toISODate(due);
 }
 
 function previousMonthForDueDate(dueDateStr) {
@@ -1550,9 +1564,16 @@ async function saveData(options = {}) {
       body: JSON.stringify({
         app: "House Maintenance Utilities Contacts Finance Credit Card Tracker",
         updatedAt: new Date().toISOString(),
+        baseUpdatedAt: cloudUpdatedAt,
         data: state
       })
     });
+
+    if (res.status === 409) {
+      const conflict = new Error("Another device saved newer changes, so this change was NOT saved to the cloud. Reload the page to see them, then make the change again.");
+      conflict.conflict = true;
+      throw conflict;
+    }
 
     if (!res.ok) {
       let detail = "";
@@ -1564,14 +1585,18 @@ async function saveData(options = {}) {
       }
       throw new Error(`Cloud save failed with ${res.status}.${detail}`);
     }
+    const saved = await res.json().catch(() => ({}));
+    if (saved.updatedAt) cloudUpdatedAt = saved.updatedAt;
     cloudStorageAvailable = true;
     setCloudStatus("Shared cloud storage is connected. Last change was saved to Cloudflare KV.", "ok");
   } catch (err) {
     cloudStorageAvailable = false;
-    const message = `Cloud save failed. Your change was saved only in this browser and will not appear on another device until Cloudflare Pages Functions and the TRACKER_BACKUPS KV binding are working. ${err.message || err}`;
+    const message = err.conflict
+      ? err.message
+      : `Cloud save failed. Your change was saved only in this browser and will not appear on another device until Cloudflare Pages Functions and the TRACKER_BACKUPS KV binding are working. ${err.message || err}`;
     console.error("Failed saving to cloud storage; local backup was kept", err);
     setCloudStatus(message, "warn");
-    if (!cloudSaveWarningShown) {
+    if (!cloudSaveWarningShown || err.conflict) {
       cloudSaveWarningShown = true;
       alert(message);
     }
@@ -1695,7 +1720,8 @@ function applyUtilityAutopay() {
   });
 
   if (changed) {
-    safeLocalStorageSet(STORAGE_KEY, JSON.stringify(state, null, 2));
+    // Save to the cloud too. Deferred so the save does not re-enter render() mid-pass.
+    setTimeout(() => saveData({ skipAutoBackup: true }), 0);
   }
 }
 
@@ -1874,6 +1900,7 @@ function renderUtilities() {
     const oldPaidCount = allBillsForHouse.filter(u => u.paid === "paid").length;
 
     const visibleBills = allBillsForHouse.filter(u => {
+      if (isSupersededPaidPeriod(u, state.utilities, utilityBillKey)) return false;
       const s = utilityStatus(u).key;
       const text = `${houseDisplayName(house)} ${u.type} ${u.provider} ${u.account} ${u.notes} ${u.paid} ${u.paidDate}`.toLowerCase();
       const showingAllStatuses = statusFilter === "all";
@@ -1919,6 +1946,7 @@ function renderUtilities() {
   // Standalone Other section
   const allOtherBills = (state.utilities || []).filter(u => u.houseId === "other" || isOtherBillType(u.type));
   const visibleOtherBills = prepareUtilityTableRows(allOtherBills.filter(u => {
+    if (isSupersededPaidPeriod(u, state.utilities, utilityBillKey)) return false;
     const s = utilityStatus(u).key;
     const text = `other ${u.type} ${u.provider} ${u.account} ${u.notes} ${u.paid} ${u.paidDate}`.toLowerCase();
     const showingAllStatuses = statusFilter === "all";
@@ -2316,11 +2344,10 @@ function hasMatchingUnpaidFinanceItem(item) {
     existing.id !== item.id &&
     existing.houseId === item.houseId &&
     (existing.sourceRowType || "") === (item.sourceRowType || "") &&
-    existing.name === item.name &&
-    existing.company === item.company &&
-    existing.account === item.account &&
-    existing.due === item.due &&
-    existing.paid !== "paid"
+    normBillKey(existing.name) === normBillKey(item.name) &&
+    normBillKey(existing.company) === normBillKey(item.company) &&
+    normBillKey(existing.account) === normBillKey(item.account) &&
+    isOpenBillPeriod(existing)
   );
 }
 
@@ -2610,6 +2637,7 @@ function renderFinance() {
 
   (state.financeItems || []).forEach(item => {
     if (houseFilter !== "all" && houseFilter !== item.houseId) return;
+    if (isSupersededPaidPeriod(item, state.financeItems, financeItemKey)) return;
     const house = state.houses.find(h => h.id === item.houseId);
     if (!house) return;
     const searchable = `${houseDisplayName(house)} ${item.name} ${item.company} ${item.account} ${item.notes}`.toLowerCase();
@@ -2946,6 +2974,7 @@ function renderOtherBills() {
   const q = otherBillsSearch.value.toLowerCase().trim();
   const statusFilter = otherBillsStatusFilter.value;
   let bills = state.otherBills.filter(b => {
+    if (isSupersededPaidPeriod(b, state.otherBills, utilityBillKey)) return false;
     const s = otherBillStatus(b).key;
     const text = `${b.type} ${b.provider} ${b.account} ${b.notes} ${b.paid} ${b.due}`.toLowerCase();
     const ok = statusFilter === "all" || (statusFilter === "overdue" && s === "unpaid-overdue") || (statusFilter === "unpaid" && b.paid === "unpaid") || (statusFilter === "paid" && b.paid === "paid");
@@ -3008,21 +3037,20 @@ function buildNextOtherBillFrom(source) {
   };
 }
 
-function hasMatchingUnpaidOtherBill(source, due) {
+function hasOpenOtherBillPeriod(source) {
   return (state.otherBills || []).some(b =>
     b.id !== source.id &&
-    b.type === source.type &&
-    b.provider === source.provider &&
-    b.account === source.account &&
-    b.due === due &&
-    b.paid !== "paid"
+    normBillKey(b.type) === normBillKey(source.type) &&
+    normBillKey(b.provider) === normBillKey(source.provider) &&
+    normBillKey(b.account) === normBillKey(source.account) &&
+    isOpenBillPeriod(b)
   );
 }
 
 function addNextOtherBillFrom(source) {
   if (!source || source.paid !== "paid") return null;
   const newBill = buildNextOtherBillFrom(source);
-  if (!newBill || hasMatchingUnpaidOtherBill(source, newBill.due)) return null;
+  if (!newBill || hasOpenOtherBillPeriod(source)) return null;
   state.otherBills.push(newBill);
   return newBill;
 }

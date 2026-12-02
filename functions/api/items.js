@@ -81,11 +81,25 @@ export async function onRequest(context) {
     return jsonResponse({ error: "Expected a full tracker state wrapper with a data object." }, { status: 400 });
   }
 
+  const { baseUpdatedAt, ...payload } = body;
+
+  // Reject writes based on an older copy so a stale tab or device cannot silently overwrite newer data.
+  if (baseUpdatedAt) {
+    const current = await kv.get(DATA_KEY, "json");
+    if (current && current.updatedAt && current.updatedAt !== baseUpdatedAt) {
+      return jsonResponse(
+        { error: "Stored data was changed by another save.", updatedAt: current.updatedAt },
+        { status: 409 }
+      );
+    }
+  }
+
+  const updatedAt = new Date().toISOString();
   await saveData({
-    ...body,
-    app: body.app || "House Maintenance Utilities Contacts Finance Tracker",
-    updatedAt: new Date().toISOString()
+    ...payload,
+    app: payload.app || "House Maintenance Utilities Contacts Finance Tracker",
+    updatedAt
   });
 
-  return jsonResponse({ success: true });
+  return jsonResponse({ success: true, updatedAt });
 }
